@@ -1,0 +1,31 @@
+# NS2 lab: Ubuntu 20.04 + prebuilt ns2 2.35 / nam 1.15 + Java 8u181
+# Start:  docker compose up --build -d
+# Open:   http://localhost:6080
+# Stop:   docker compose down
+services:
+  ns2lab:
+    image: ns2lab:focal
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM ubuntu:20.04
+        RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ns2 nam xvfb x11vnc novnc websockify fluxbox xterm xfonts-base gawk gnuplot-x11 nano
+        COPY --from=adoptopenjdk/openjdk8:jdk8u181-b13 /opt/java/openjdk /opt/java
+        ENV JAVA_HOME=/opt/java PATH=/opt/java/bin:$$PATH DISPLAY=:0
+    command:
+      - bash
+      - -c
+      - |
+        rm -f /tmp/.X0-lock /tmp/.X11-unix/X0
+        Xvfb :0 -screen 0 1280x800x24 &
+        until [ -e /tmp/.X11-unix/X0 ]; do sleep 0.2; done
+        fluxbox >/dev/null 2>&1 &
+        x11vnc -display :0 -forever -shared -nopw -localhost -quiet -bg
+        xterm -geometry 100x30+20+20 &
+        exec websockify --web /usr/share/novnc 6080 localhost:5900
+    working_dir: /work
+    volumes:
+      - ./work:/work
+    ports:
+      - "127.0.0.1:6080:6080"
