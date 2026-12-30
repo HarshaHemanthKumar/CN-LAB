@@ -1,0 +1,317 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>tiger</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100%; height: 100%; cursor: none; }
+  #msg { position: fixed; inset: auto 0 12px 0; text-align: center; color: #c66; font: 14px monospace; }
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+<div id="msg"></div>
+<script type="module">
+// ---- settings ------------------------------------------------------------
+const IMAGE = 'tiger.jpg';
+const EYE = [0.3925, 0.385];       // eye to zoom into, as a fraction of the image
+const ZOOM = 7.0;                  // final magnification
+const GRID = [960, 542];           // particles across and down (about 520,000)
+const T = {                        // seconds
+  breakStart: 3, breakEnd: 6,
+  formEnd: 9.5,
+  zoomStart: 13, zoomEnd: 22
+};
+
+// ---- setup ---------------------------------------------------------------
+const canvas = document.getElementById('view');
+const msg = document.getElementById('msg');
+const gl = canvas.getContext('webgl2', { antialias: false, preserveDrawingBuffer: true });
+if (!gl) { msg.textContent = 'This needs a browser with WebGL2.'; throw new Error('no webgl2'); }
+
+const source = '<!doctype html>\n' + document.documentElement.outerHTML;
+
+const image = new Image();
+image.src = IMAGE;
+try { await image.decode(); }
+catch (e) { msg.textContent = 'Could not load ' + IMAGE + '. Start a local server in this folder.'; throw e; }
+
+function program(vs, fs) {
+  const p = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, '#version 300 es\nprecision highp float;\n' + src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    gl.attachShader(p, s);
+  }
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const u = {};
+  const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) {
+    const name = gl.getActiveUniform(p, i).name;
+    u[name] = gl.getUniformLocation(p, name);
+  }
+  return { p, u };
+}
+
+// a textured rectangle, used for the code screen and for the sharp final image
+const quad = program(`
+  uniform vec2 uView, uCentre, uOrigin, uSize;
+  uniform float uScale;
+  out vec2 vUv;
+  void main() {
+    vec2 c = vec2(gl_VertexID & 1, gl_VertexID >> 1);
+    vec2 s = (uOrigin + c * uSize - uCentre) * uScale + uView * 0.5;
+    gl_Position = vec4(s / uView * vec2(2, -2) + vec2(-1, 1), 0, 1);
+    vUv = c;
+  }`, `
+  uniform sampler2D uTex;
+  uniform float uAlpha;
+  in vec2 vUv;
+  out vec4 o;
+  void main() { o = vec4(texture(uTex, vUv).rgb, uAlpha); }`);
+
+const dots = program(`
+  layout(location = 0) in vec4 aStart;   // x, y in screen pixels, two random numbers
+  layout(location = 1) in vec3 aColour;  // syntax colour
+  uniform sampler2D uTex;
+  uniform vec2 uView, uCentre, uOrigin, uSize, uGrid;
+  uniform float uScale, uTime, uBreakStart, uBreakEnd, uFormEnd;
+  out vec3 vColour;
+  out float vAlpha;
+
+  float ease(float x) { return x < .5 ? 4.*x*x*x : 1. - pow(-2.*x + 2., 3.) / 2.; }
+
+  vec2 flow(vec2 p, float t) {
+    return vec2(sin(p.y * 7.1 + t * 1.7) + sin(p.y * 17.0 - p.x * 5.0 + t * 2.3) * .5,
+                cos(p.x * 6.3 - t * 1.3) + cos(p.x * 15.0 + p.y * 9.0 + t * 1.9) * .5);
+  }
+
+  void main() {
+    int cols = int(uGrid.x);
+    vec2 cell = vec2(gl_VertexID % cols, gl_VertexID / cols);
+    vec2 uv = (cell + .5 + (aStart.zw - .5) * .8) / uGrid;
+    vec2 target = uOrigin + uv * uSize;
+
+    float lift = ease(clamp((uTime - uBreakStart - aStart.z * 1.2) / (uBreakEnd - uBreakStart), 0., 1.));
+    float land = ease(clamp((uTime - uBreakEnd + .8 - aStart.w * 1.3) / (uFormEnd - uBreakEnd - .5), 0., 1.));
+
+    float unit = min(uView.x, uView.y);
+    vec2 cloud = uView * .5 + (aStart.xy - uView * .5) * .8 + (aStart.zw - .5) * unit * .55;
+    vec2 pos = mix(aStart.xy, cloud, lift);
+    pos = mix(pos, target, land);
+    float turbulence = lift * (1. - land);
+    pos += flow(pos / unit, uTime) * unit * .11 * turbulence;
+    pos += flow(uv * 40., uTime * .8) * .35 * land;   // faint shimmer
+
+    vec2 s = (pos - uCentre) * uScale + uView * .5;
+    gl_Position = vec4(s / uView * vec2(2, -2) + vec2(-1, 1), 0, 1);
+
+    float spacing = uSize.x / uGrid.x;
+    gl_PointSize = max(1.0, mix(2.0, spacing * 1.7 * uScale, land));
+
+    vec3 finalColour = textureLod(uTex, uv, 1.0).rgb;
+    vec3 warm = vec3(.93, .83, .66);
+    vColour = mix(aColour, warm * (.45 + .55 * aStart.z), smoothstep(0., 1., lift));
+    vColour = mix(vColour, finalColour, land);
+    vAlpha = smoothstep(uBreakStart, uBreakStart + .5, uTime) * mix(.75, 1.0, land);
+  }`, `
+  in vec3 vColour;
+  in float vAlpha;
+  out vec4 o;
+  void main() {
+    float d = length(gl_PointCoord - .5);
+    o = vec4(vColour, vAlpha * smoothstep(.55, .3, d));
+  }`);
+
+function texture(src) {
+  const t = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+  gl.generateMipmap(gl.TEXTURE_2D);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  return t;
+}
+
+// shrink the picture only if this graphics card cannot hold it
+const limit = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+let picture = image;
+if (image.width > limit) {
+  picture = document.createElement('canvas');
+  picture.width = limit;
+  picture.height = Math.round(image.height * limit / image.width);
+  picture.getContext('2d').drawImage(image, 0, 0, picture.width, picture.height);
+}
+const imageTex = texture(picture);
+
+// ---- the code screen -----------------------------------------------------
+function drawCode(w, h) {
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const g = c.getContext('2d', { willReadFrequently: true });
+  const size = Math.max(10, Math.round(h / 52));
+  const line = Math.round(size * 1.35);
+  g.fillStyle = '#16120f'; g.fillRect(0, 0, w, h);
+  g.fillStyle = '#26201c'; g.fillRect(0, 0, w, line * 1.6);
+  g.font = size + 'px Menlo, Consolas, monospace';
+  g.textBaseline = 'middle';
+  g.fillStyle = '#e8d9c0'; g.fillText('index.html', size * 4, line * .8);
+
+  const rules = /(\/\/.*)|('[^']*'|`[^`]*`)|\b(const|let|function|return|for|if|new|await|import|uniform|in|out|void|float|vec2|vec3|vec4)\b|(\b\d+(?:\.\d*)?\b)|([A-Za-z_]\w*(?=\())|([{}()\[\];,=<>+\-*\/])/g;
+  const palette = ['#7d8c6a', '#e0a15a', '#d9707f', '#b79ae0', '#7fb8d9', '#a99c8c'];
+  const rows = Math.floor(h / line) - 2;
+  const lines = source.split('\n');
+  const columns = Math.ceil(lines.length / rows) > 1 && w > h ? 2 : 1;
+  for (let col = 0; col < columns; col++) {
+    for (let r = 0; r < rows; r++) {
+      const i = col * rows + r;
+      if (i >= lines.length) break;
+      const x0 = col * w / columns + size;
+      const y = line * 2 + r * line;
+      g.fillStyle = '#5d5249'; g.fillText(String(i + 1).padStart(3), x0, y);
+      let x = x0 + size * 3;
+      const text = lines[i].slice(0, Math.floor((w / columns - size * 5) / (size * .6)));
+      let last = 0;
+      const put = (s, colour) => { g.fillStyle = colour; g.fillText(s, x, y); x += g.measureText(s).width; };
+      for (const m of text.matchAll(rules)) {
+        if (m.index > last) put(text.slice(last, m.index), '#d8cbb8');
+        put(m[0], palette[m.slice(1).findIndex(v => v !== undefined)]);
+        last = m.index + m[0].length;
+      }
+      if (last < text.length) put(text.slice(last), '#d8cbb8');
+    }
+  }
+  return { canvas: c, ctx: g, top: line * 2 - size };
+}
+
+// every particle starts on a lit pixel of the code
+function makeParticles(code, w, h) {
+  const px = code.ctx.getImageData(0, 0, w, h).data;
+  const lit = [];
+  for (let y = code.top; y < h; y += 2)
+    for (let x = 0; x < w; x += 2) {
+      const i = (y * w + x) * 4;
+      if (px[i] + px[i + 1] + px[i + 2] > 180) lit.push(i / 4);
+    }
+  let seed = 7;
+  const random = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  const count = GRID[0] * GRID[1];
+  const data = new Float32Array(count * 7);
+  for (let n = 0; n < count; n++) {
+    const p = lit[Math.floor(random() * lit.length)];
+    data.set([p % w + random() * 2, Math.floor(p / w) + random() * 2, random(), random(),
+              px[p * 4] / 255, px[p * 4 + 1] / 255, px[p * 4 + 2] / 255], n * 7);
+  }
+  return data;
+}
+
+const vao = gl.createVertexArray();
+const buffer = gl.createBuffer();
+let codeTex, W, H;
+
+function resize() {
+  const dpr = Math.min(devicePixelRatio, 2);
+  W = canvas.width = Math.round(innerWidth * dpr);
+  H = canvas.height = Math.round(innerHeight * dpr);
+  const code = drawCode(W, H);
+  if (codeTex) gl.deleteTexture(codeTex);
+  codeTex = texture(code.canvas);
+  gl.bindVertexArray(vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+  gl.bufferData(gl.ARRAY_BUFFER, makeParticles(code, W, H), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 28, 0);
+  gl.enableVertexAttribArray(1);
+  gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 28, 16);
+}
+
+// ---- drawing -------------------------------------------------------------
+const smooth = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+
+function drawQuad(tex, origin, size, centre, scale, alpha) {
+  gl.useProgram(quad.p);
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.uniform2f(quad.u.uView, W, H);
+  gl.uniform2fv(quad.u.uCentre, centre);
+  gl.uniform2fv(quad.u.uOrigin, origin);
+  gl.uniform2fv(quad.u.uSize, size);
+  gl.uniform1f(quad.u.uScale, scale);
+  gl.uniform1f(quad.u.uAlpha, alpha);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+}
+
+function draw(t) {
+  gl.viewport(0, 0, W, H);
+  gl.clearColor(0, 0, 0, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+  const fit = Math.min(W / image.width, H / image.height);
+  const size = [image.width * fit, image.height * fit];
+  const origin = [(W - size[0]) / 2, (H - size[1]) / 2];
+  const middle = [W / 2, H / 2];
+  const eye = [origin[0] + EYE[0] * size[0], origin[1] + EYE[1] * size[1]];
+
+  // slow push while the face holds, then an even-paced zoom into the eye
+  const push = 1 + .06 * smooth(T.formEnd, T.zoomStart, t);
+  const z = smooth(T.zoomStart, T.zoomEnd, t);
+  const scale = push * Math.pow(ZOOM / push, z);
+  const k = (1 / scale - 1 / ZOOM) / (1 - 1 / ZOOM);
+  const towards = Math.min(1, Math.max(0, k));
+  const centre = [eye[0] + (middle[0] - eye[0]) * towards, eye[1] + (middle[1] - eye[1]) * towards];
+
+  const codeAlpha = 1 - smooth(T.breakStart, T.breakStart + 1.2, t);
+  if (codeAlpha > 0) drawQuad(codeTex, [0, 0], [W, H], middle, 1, codeAlpha);
+
+  const sharp = smooth(1.25, 2.8, scale);
+  if (t > T.breakStart && sharp < 1) {
+    gl.useProgram(dots.p);
+    gl.bindVertexArray(vao);
+    gl.bindTexture(gl.TEXTURE_2D, imageTex);
+    gl.uniform2f(dots.u.uView, W, H);
+    gl.uniform2fv(dots.u.uCentre, centre);
+    gl.uniform2fv(dots.u.uOrigin, origin);
+    gl.uniform2fv(dots.u.uSize, size);
+    gl.uniform2fv(dots.u.uGrid, GRID);
+    gl.uniform1f(dots.u.uScale, scale);
+    gl.uniform1f(dots.u.uTime, t);
+    gl.uniform1f(dots.u.uBreakStart, T.breakStart);
+    gl.uniform1f(dots.u.uBreakEnd, T.breakEnd);
+    gl.uniform1f(dots.u.uFormEnd, T.formEnd);
+    gl.drawArrays(gl.POINTS, 0, GRID[0] * GRID[1]);
+  }
+  if (sharp > 0) drawQuad(imageTex, origin, size, centre, scale, sharp);
+}
+
+// ---- controls ------------------------------------------------------------
+// Space: start or pause. R: back to the code. F: full screen.
+// Add ?t=12 to the address to freeze on second 12.
+const frozen = new URLSearchParams(location.search).get('t');
+let time = frozen === null ? 0 : Number(frozen), playing = false, previous = null;
+
+addEventListener('keydown', e => {
+  if (e.code === 'Space') { e.preventDefault(); playing = !playing; }
+  if (e.code === 'KeyR') { time = 0; playing = false; }
+  if (e.code === 'KeyF') document.fullscreenElement ? document.exitFullscreen() : canvas.requestFullscreen();
+});
+canvas.addEventListener('click', () => { playing = !playing; });
+addEventListener('resize', resize);
+
+window.seek = t => { time = t; draw(t); };   // used to export frames
+
+resize();
+requestAnimationFrame(function frame(now) {
+  if (playing && previous !== null) time += Math.min(.1, (now - previous) / 1000);
+  previous = now;
+  draw(time);
+  requestAnimationFrame(frame);
+});
+</script>
+</body>
+</html>
